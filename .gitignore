@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# PyInstaller / сборка
+build/
+dist/
+*.spec.bak
+selftest.txt
+
+# Локальные данные приложения (заметки, напоминания, настройки)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Материалы другого проекта (расширение Chrome «Tab Sessions»)
+/chrome-extension/
+/chrome-extension.7z
+/_test_final.js
+
+# Редакторы / ОС
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
