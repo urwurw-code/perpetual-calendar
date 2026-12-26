@@ -55,7 +55,7 @@ from window_state import (
 )
 
 APP_TITLE = "Вечный календарь"
-APP_VERSION = "2.6"
+APP_VERSION = "2.6.1"
 
 # ---------- палитра ----------
 BG = "#eef2f8"
@@ -121,6 +121,17 @@ def shade_color(color: str, factor: float) -> str:
         return color
     r, g, b = (max(0, min(255, int(round(ch * factor)))) for ch in rgb)
     return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def mix_color(color_a: str, color_b: str, t: float) -> str:
+    """Смешивает два цвета: t=0 — color_a, t=1 — color_b."""
+    a = _hex_rgb(color_a)
+    b = _hex_rgb(color_b)
+    if a is None or b is None:
+        return color_a
+    r, g, bl = (max(0, min(255, int(round(x * (1.0 - t) + y * t))))
+                for x, y in zip(a, b))
+    return f"#{r:02x}{g:02x}{bl:02x}"
 
 # ---------- темы ----------
 
@@ -451,8 +462,8 @@ def build_cal_fonts(root: tk.Tk, factor: float) -> dict[str, tuple]:
     return {
         "month": (f, size(11, 7), "bold"),
         "weekday": (f, size(7, 6), "bold"),
-        "day": (f, size(9, 6)),
-        "day_bold": (f, size(9, 6), "bold"),
+        "day": (f, size(10, 6), "bold"),
+        "day_bold": (f, size(10, 6), "bold"),
         "tiny": (f, size(6, 5)),
         "label": (f, size(7, 5)),
     }
@@ -556,10 +567,11 @@ class MonthCard(tk.Canvas):
     def _calc_geometry(self) -> None:
         m = self.app.cfm
         self._pad = max(2, cpx(6))
-        self._hpad = max(1.0, 1.6 * CAL_SCALE)
+        self._hpad = max(2.0, 2.4 * CAL_SCALE)
         self._cell_gap = max(1, cpx(1))
         self._vpad = max(1, cpx(2))
-        self._block_gap = max(1, cpx(1))
+        self._head_vpad = max(2, cpx(2))
+        self._block_gap = max(2, cpx(3))
         self._bottom_pad = max(2, cpx(4))
         compact = cal_compact()
         self._show_sun = bool(self.app.show_sun_cells) and not compact
@@ -577,11 +589,20 @@ class MonthCard(tk.Canvas):
         self.w = max(cpx(CAL_WIDTH), cpx(170))
         self._cell_w = (self.w - 2 * self._pad) / 7.0
         self._line1_h = max(self._lh_day, self._lh_tiny)
+        self._header_h = self._line1_h + 2 * self._head_vpad
+        self._astro_gap = max(1, cpx(1))
         self._sun_h = 3 * self._lh_tiny if self._show_sun else 0
-        self._content_h = (self._vpad * 2 + self._line1_h + self._block_gap
-                           + self._lh_label)
+        astro_h = 0
+        if self._show_moon:
+            astro_h += self._lh_tiny
+            if self._show_sun:
+                astro_h += self._astro_gap
         if self._show_sun:
-            self._content_h += self._sun_h + self._block_gap
+            astro_h += self._sun_h
+        self._content_h = (self._header_h + self._block_gap + self._lh_label
+                           + self._vpad)
+        if astro_h:
+            self._content_h += astro_h + self._block_gap
         self._row_h = self._content_h + self._cell_gap
         self.h = int(round(self._grid_top + 6 * self._row_h
                            - self._cell_gap + self._bottom_pad))
@@ -669,14 +690,22 @@ class MonthCard(tk.Canvas):
             fill = shade_color(base_fill, 0.92) if base_fill else GHOST_ACTIVE
         else:
             fill = base_fill
+        cell_r = max(2, cpx(4))
         if fill:
-            rounded_rect(self, x0, y0, x1, y1, max(2, cpx(4)),
+            rounded_rect(self, x0, y0, x1, y1, cell_r,
                          fill=fill, outline="")
 
         # Текст на цветной заливке (выделение или цвет группы) — контрастный.
         on_color = bool(selected or highlight_color is not None)
         text_on_fill = contrast_color(fill or CARD) if (on_color and fill) else None
         secondary = text_on_fill or MUTED
+
+        # Шапка ячейки: число месяца отделено мягкой подложкой от данных
+        # о Солнце и Луне (без рамок и линий).
+        header_base = fill or CARD
+        header_fill = mix_color(header_base, TEXT, 0.07)
+        rounded_rect(self, x0, y0, x1, y0 + self._header_h, cell_r,
+                     fill=header_fill, outline="")
 
         is_today = d == date.today()
         if text_on_fill:
@@ -693,9 +722,9 @@ class MonthCard(tk.Canvas):
             number_color = TEXT
         number_font = cf["day_bold"] if (is_today or info.is_holiday) else cf["day"]
 
-        # Верхняя строка: число слева, фаза Луны и лунный день справа.
-        top_cy = y0 + self._vpad + self._line1_h / 2.0
-        r_day = self._lh_day / 2.0
+        # Шапка ячейки: только число месяца, без соседних данных.
+        top_cy = y0 + self._header_h / 2.0
+        r_day = self._line1_h / 2.0
         day_cx = x0 + self._hpad + r_day
         if is_today:
             circle_fill = (contrast_color(ACCENT) if selected else ACCENT)
@@ -711,15 +740,19 @@ class MonthCard(tk.Canvas):
             font=number_font, fill=num_color,
         )
 
+        # Астрономический блок начинается под шапкой: отдельная строка Луны
+        # (значок фазы и лунный день), затем строки Солнца.
+        astro_top = y0 + self._header_h + self._block_gap
         if self._show_moon:
             moon = self.app.moon_for(d)
             if moon is not None:
-                r_m = max(2.2, self._lh_tiny * 0.30)
-                cx_m = x1 - self._hpad - r_m
+                moon_cy = astro_top + self._lh_tiny / 2.0
+                r_m = max(2.0, self._lh_tiny * 0.28)
+                cx_m = x0 + self._hpad + r_m * 1.5
                 lit, dark = moon_colors_for(fill)
-                draw_moon_icon(self, cx_m, top_cy, r_m, moon.elong, lit, dark)
+                draw_moon_icon(self, cx_m, moon_cy, r_m, moon.elong, lit, dark)
                 self.create_text(
-                    cx_m - r_m - max(1.0, 0.8 * CAL_SCALE), top_cy,
+                    x1 - self._hpad, moon_cy,
                     text=str(moon.lunar_day), anchor="e",
                     font=cf["tiny"], fill=secondary,
                 )
@@ -727,8 +760,9 @@ class MonthCard(tk.Canvas):
         if self._show_sun:
             sun = self.app.sun_for(d)
             if sun is not None:
-                block_top = (y0 + self._vpad + self._line1_h
-                             + self._block_gap)
+                block_top = astro_top
+                if self._show_moon:
+                    block_top += self._lh_tiny + self._astro_gap
                 if sun.polar:
                     mid = block_top + self._sun_h / 2.0
                     r_s = max(1.8, self._lh_tiny * 0.24)
@@ -2269,9 +2303,10 @@ class HelpWindow(tk.Toplevel):
 
 СОЛНЦЕ, ЛУНА И МЕСТО РАСЧЁТА
 
-• В ячейке дня: слева сверху число, справа — значок фазы Луны и номер
-  лунного дня; ниже — «↑ восход», «↓ закат» и «☀ долгота дня» (в
-  полярный день/ночь — «24 часа» или «0 часов»); внизу — подпись
+• В ячейке дня сверху — отдельная шапка с числом месяца (крупнее и
+  жирнее, на мягкой подложке). Под ней — строка Луны: значок фазы слева,
+  номер лунного дня справа; затем «↑ восход», «↓ закат» и «☀ долгота
+  дня» (в полярный день/ночь — «24 часа» или «0 часов»); внизу — подпись
   выделения и точки пометок. В компактном режиме (размер календаря
   ниже 85 %) солнце и Луна в ячейках скрываются.
 • Солнце: восход, закат и долгота дня по формулам NOAA. Луна: фаза,
