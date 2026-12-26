@@ -1,15 +1,22 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from PyInstaller.utils.hooks import collect_data_files
+
+tz_datas = collect_data_files('tzdata')
+
 a = Analysis(
     ['calendar_app.py'],
     pathex=[],
     binaries=[],
-    datas=[('app.ico', '.')],
+    datas=[('app.ico', '.'), ('cities_data.json.gz', '.')] + tz_datas,
     hiddenimports=[
         'pystray._win32',
         'PIL.ImageDraw',
         'PIL.ImageTk',
         'winreg',
+        'tzdata',
+        'tzdata.zoneinfo',
+        'zoneinfo',
     ],
     hookspath=[],
     hooksconfig={},

@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import calendar as pycalendar
 import csv
+import math
 import os
 import queue
 import re
@@ -17,7 +19,9 @@ from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 from tkinter import colorchooser, filedialog, font as tkfont, messagebox, ttk
 
+import astro
 import autostart
+import geo_data
 from holidays_ru import (
     MONTHS_GEN,
     MONTHS_NOM,
@@ -51,7 +55,7 @@ from window_state import (
 )
 
 APP_TITLE = "Вечный календарь"
-APP_VERSION = "2.5"
+APP_VERSION = "2.6"
 
 # ---------- палитра ----------
 BG = "#eef2f8"
@@ -369,10 +373,24 @@ def set_active_theme(name: str) -> str:
 DPI_SCALE = 1.0
 USER_SCALE = 1.0
 SCALE = 1.0
+# Отдельный масштаб календаря (карточки, ячейки, шрифты календаря).
+CAL_USER_SCALE = 1.0
+CAL_SCALE = 1.0
+CAL_WIDTH = 268
+COMPACT_CAL_SCALE = 0.85
 
 
 def px(value: float) -> int:
     return int(round(value * SCALE))
+
+
+def cpx(value: float) -> int:
+    return int(round(value * CAL_SCALE))
+
+
+def cal_compact() -> bool:
+    """При уменьшении календаря ячейки переходят в компактный вид."""
+    return CAL_USER_SCALE < COMPACT_CAL_SCALE - 1e-9
 
 
 def fmt_dmy(d: date) -> str:
@@ -423,6 +441,70 @@ def build_fonts(root: tk.Tk) -> dict[str, tuple]:
     }
 
 
+def build_cal_fonts(root: tk.Tk, factor: float) -> dict[str, tuple]:
+    """Шрифты календаря: зависят только от размера календаря."""
+    f = choose_family(root)
+
+    def size(value: int, minimum: int = 5) -> int:
+        return max(minimum, int(round(value * factor)))
+
+    return {
+        "month": (f, size(11, 7), "bold"),
+        "weekday": (f, size(7, 6), "bold"),
+        "day": (f, size(9, 6)),
+        "day_bold": (f, size(9, 6), "bold"),
+        "tiny": (f, size(6, 5)),
+        "label": (f, size(7, 5)),
+    }
+
+
+def font_linespaces(fonts: dict[str, tuple]) -> dict[str, int]:
+    return {
+        key: tkfont.Font(font=spec).metrics("linespace")
+        for key, spec in fonts.items()
+    }
+
+
+def moon_colors_for(bg: str | None) -> tuple[str, str]:
+    """Цвета освещённой и тёмной частей лунного диска на фоне bg."""
+    base = bg or CARD
+    rgb = _hex_rgb(base)
+    lum = 0.0
+    if rgb is not None:
+        lum = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255.0
+    if lum < 0.5:
+        return "#fde68a", "#64748b"
+    if lum > 0.75:
+        return "#d97706", "#64748b"
+    return "#fde68a", "#94a3b8"
+
+
+def draw_moon_icon(canvas: tk.Canvas, cx: float, cy: float, r: float,
+                   elong_deg: float, lit: str, dark: str) -> None:
+    """Рисует фазу Луны векторно (без шрифтов и эмодзи).
+
+    elong_deg — элонгация Луны от Солнца (0 — новолуние, 180 — полнолуние).
+    """
+    canvas.create_oval(cx - r, cy - r, cx + r, cy + r, fill=dark, outline="")
+    angle = elong_deg % 360.0
+    cos_phi = math.cos(math.radians(angle))
+    waxing = angle <= 180.0
+    steps = 14
+    pts: list[float] = []
+    for i in range(steps + 1):
+        t = -math.pi / 2.0 + math.pi * i / steps
+        x = r * math.cos(t)
+        y = r * math.sin(t)
+        pts.extend((cx + (x if waxing else -x), cy + y))
+    for i in range(steps + 1):
+        t = math.pi / 2.0 - math.pi * i / steps
+        x = r * cos_phi * math.cos(t)
+        y = r * math.sin(t)
+        pts.extend((cx + (x if waxing else -x), cy + y))
+    if len(pts) >= 6:
+        canvas.create_polygon(pts, fill=lit, outline="")
+
+
 def open_path(path: str | Path) -> None:
     try:
         if sys.platform == "win32":
@@ -441,25 +523,26 @@ def resource_path(name: str) -> Path:
 
 
 class MonthCard(tk.Canvas):
-    """Карточка одного месяца, нарисованная на Canvas."""
+    """Карточка одного месяца, нарисованная на Canvas.
+
+    Без рамок и теней: карточка и ячейки держатся на фоне и отступах.
+    Размер зависит от настроек «Размер календаря» и отображаемых блоков
+    (солнце, Луна, подпись выделения).
+    """
 
     def __init__(self, parent, app: "CalendarApp", month: int):
-        self.w = px(252)
-        self.h = px(232)
-        super().__init__(
-            parent, width=self.w, height=self.h, bg=BG,
-            highlightthickness=0, bd=0,
-        )
         self.app = app
         self.month = month
         self.year = app.year
         self._hover: date | None = None
         self._grid: list[list] = []
-        self._pad = px(10)
-        self._grid_top = px(50)
-        self._cell_h = px(27)
-        self._cell_w = (self.w - 2 * self._pad) / 7
-        self._label_font = tkfont.Font(font=self.app.f["tiny"])
+        self.cf = app.cf
+        self._label_font = tkfont.Font(font=self.cf["label"])
+        self._calc_geometry()
+        super().__init__(
+            parent, width=self.w, height=self.h, bg=BG,
+            highlightthickness=0, bd=0,
+        )
         self.bind("<Button-1>", self._on_click)
         self.bind("<Motion>", self._on_motion)
         self.bind("<Leave>", self._on_leave)
@@ -468,31 +551,74 @@ class MonthCard(tk.Canvas):
         self.bind("<ButtonRelease-3>", self._on_right_release)
         self.redraw()
 
+    # ---------- геометрия ----------
+
+    def _calc_geometry(self) -> None:
+        m = self.app.cfm
+        self._pad = max(2, cpx(6))
+        self._hpad = max(1.0, 1.6 * CAL_SCALE)
+        self._cell_gap = max(1, cpx(1))
+        self._vpad = max(1, cpx(2))
+        self._block_gap = max(1, cpx(1))
+        self._bottom_pad = max(2, cpx(4))
+        compact = cal_compact()
+        self._show_sun = bool(self.app.show_sun_cells) and not compact
+        self._show_moon = bool(self.app.show_moon_cells) and not compact
+        self._lh_month = m["month"]
+        self._lh_tiny = m["tiny"]
+        self._lh_label = m["label"]
+        self._lh_weekday = m["weekday"]
+        self._lh_day = m["day_bold"]
+        self._top = max(3, cpx(5))
+        self._weekday_gap_top = max(2, cpx(4))
+        self._grid_gap = max(1, cpx(2))
+        self._grid_top = (self._top + self._lh_month + self._weekday_gap_top
+                          + self._lh_weekday + self._grid_gap)
+        self.w = max(cpx(CAL_WIDTH), cpx(170))
+        self._cell_w = (self.w - 2 * self._pad) / 7.0
+        self._line1_h = max(self._lh_day, self._lh_tiny)
+        self._sun_h = 3 * self._lh_tiny if self._show_sun else 0
+        self._content_h = (self._vpad * 2 + self._line1_h + self._block_gap
+                           + self._lh_label)
+        if self._show_sun:
+            self._content_h += self._sun_h + self._block_gap
+        self._row_h = self._content_h + self._cell_gap
+        self.h = int(round(self._grid_top + 6 * self._row_h
+                           - self._cell_gap + self._bottom_pad))
+
+    def _cell_rect(self, row: int, col: int) -> tuple[float, float, float, float]:
+        g = self._cell_gap
+        x0 = self._pad + col * self._cell_w + g / 2.0
+        x1 = self._pad + (col + 1) * self._cell_w - g / 2.0
+        y0 = self._grid_top + row * self._row_h + g / 2.0
+        y1 = y0 + self._content_h
+        return x0, y0, x1, y1
+
     # ---------- рисование ----------
 
     def redraw(self) -> None:
         self.delete("all")
         w, h, pad = self.w, self.h, self._pad
-        rounded_rect(self, px(2), px(3), w - px(1), h, px(12), fill=CARD_SHADOW, outline="")
-        rounded_rect(self, 0, 0, w - px(2), h - px(3), px(12), fill=CARD, outline=BORDER, width=1)
+        rounded_rect(self, 0, 0, w, h, max(3, cpx(10)),
+                     fill=CARD, outline="")
 
         stats = month_stats(self.year, self.month)
         self.create_text(
-            px(14), px(10), text=MONTHS_NOM[self.month - 1], anchor="nw",
-            font=self.app.f["month"], fill=TEXT,
+            pad + 1, self._top, text=MONTHS_NOM[self.month - 1], anchor="nw",
+            font=self.cf["month"], fill=TEXT,
         )
         self.create_text(
-            w - px(16), px(12),
+            w - pad - 1, self._top + (self._lh_month - self._lh_tiny) / 2.0,
             text=f"{stats.working_days} р.д. · {fmt_hours(stats.hours40)} ч",
-            anchor="ne", font=self.app.f["tiny"], fill=MUTED,
+            anchor="ne", font=self.cf["tiny"], fill=MUTED,
         )
-
-        self.create_line(px(14), px(28), w - px(16), px(28), fill=BG)
+        wy = (self._top + self._lh_month + self._weekday_gap_top
+              + self._lh_weekday / 2.0)
         for i, name in enumerate(WEEKDAYS_SHORT):
             cx = pad + self._cell_w * (i + 0.5)
             self.create_text(
-                cx, px(39), text=name, anchor="center",
-                font=self.app.f["weekday"],
+                cx, wy, text=name, anchor="center",
+                font=self.cf["weekday"],
                 fill=RED if i >= 5 else MUTED,
             )
 
@@ -503,108 +629,182 @@ class MonthCard(tk.Canvas):
                     continue
                 self._draw_day(row, col, info)
 
+    def _draw_sun_icon(self, cx: float, cy: float, r: float, color: str) -> None:
+        self.create_oval(cx - r * 0.55, cy - r * 0.55, cx + r * 0.55,
+                         cy + r * 0.55, fill=color, outline="")
+        for i in range(8):
+            ang = math.pi * i / 4.0
+            ca, sa = math.cos(ang), math.sin(ang)
+            self.create_line(
+                cx + ca * r * 0.85, cy + sa * r * 0.85,
+                cx + ca * r * 1.45, cy + sa * r * 1.45,
+                fill=color, width=max(1, int(round(CAL_SCALE))),
+            )
+
     def _draw_day(self, row: int, col: int, info) -> None:
         d = info.date
-        x0 = self._pad + col * self._cell_w + px(1)
-        y0 = self._grid_top + row * self._cell_h + px(1)
-        x1 = x0 + self._cell_w - px(2)
-        y1 = y0 + self._cell_h - px(2)
-        cx = (x0 + x1) / 2
-        cy = (y0 + y1) / 2
+        x0, y0, x1, y1 = self._cell_rect(row, col)
+        cf = self.cf
 
         highlight = self.app.highlights.get(d)
         highlight_color = (
             highlight.color_for(d) if highlight is not None else None)
-        fill = None
-        outline = ""
+        base_fill = None
         if highlight_color is not None:
-            fill = highlight_color
-            outline = shade_color(highlight_color, 0.82)
+            base_fill = highlight_color
         elif info.is_holiday or info.is_transfer:
-            fill = RED_BG
+            base_fill = RED_BG
         elif not info.is_working:
-            fill = WEEKEND_BG
+            base_fill = WEEKEND_BG
         elif info.is_weekend:
-            fill = WORK_WEEKEND_BG
+            base_fill = WORK_WEEKEND_BG
         elif info.shortened:
-            fill = SHORT_BG
+            base_fill = SHORT_BG
 
+        selected = d in self.app.right_selection
+        hovered = self._hover == d
+        if selected:
+            fill = ACCENT
+        elif hovered:
+            fill = shade_color(base_fill, 0.92) if base_fill else GHOST_ACTIVE
+        else:
+            fill = base_fill
         if fill:
-            rounded_rect(
-                self, x0, y0, x1, y1, px(6), fill=fill,
-                outline=outline, width=1 if outline else 0,
-            )
-        if d in self.app.right_selection:
-            rounded_rect(
-                self, x0, y0, x1, y1, px(6), fill="",
-                outline=ACCENT, width=px(2),
-            )
-        elif self._hover == d:
-            rounded_rect(
-                self, x0, y0, x1, y1, px(6), fill="",
-                outline=ACCENT, width=1,
-            )
+            rounded_rect(self, x0, y0, x1, y1, max(2, cpx(4)),
+                         fill=fill, outline="")
+
+        # Текст на цветной заливке (выделение или цвет группы) — контрастный.
+        on_color = bool(selected or highlight_color is not None)
+        text_on_fill = contrast_color(fill or CARD) if (on_color and fill) else None
+        secondary = text_on_fill or MUTED
 
         is_today = d == date.today()
-        if is_today:
-            r = px(8)
-            self.create_oval(
-                cx - r, cy - px(4) - r, cx + r, cy - px(4) + r,
-                fill=ACCENT, outline="",
-            )
-            number_color = TODAY_WHITE
-            number_font = self.app.f["day_bold"]
+        if text_on_fill:
+            number_color = text_on_fill
+        elif info.is_holiday or info.is_transfer:
+            number_color = RED
+        elif info.is_weekend and not info.is_working:
+            number_color = WEEKEND_NUMBER
+        elif info.is_weekend:
+            number_color = ACCENT_DARK
+        elif info.shortened:
+            number_color = SHORT
         else:
-            number_font = self.app.f["day_bold"] if info.is_holiday else self.app.f["day"]
-            if highlight_color is not None:
-                number_color = contrast_color(highlight_color)
-            elif info.is_holiday or info.is_transfer:
-                number_color = RED
-            elif info.is_weekend and not info.is_working:
-                number_color = WEEKEND_NUMBER
-            elif info.is_weekend:
-                number_color = ACCENT_DARK
-            elif info.shortened:
-                number_color = SHORT
-            else:
-                number_color = TEXT
+            number_color = TEXT
+        number_font = cf["day_bold"] if (is_today or info.is_holiday) else cf["day"]
 
+        # Верхняя строка: число слева, фаза Луны и лунный день справа.
+        top_cy = y0 + self._vpad + self._line1_h / 2.0
+        r_day = self._lh_day / 2.0
+        day_cx = x0 + self._hpad + r_day
+        if is_today:
+            circle_fill = (contrast_color(ACCENT) if selected else ACCENT)
+            num_color = ACCENT if selected else contrast_color(ACCENT)
+            self.create_oval(
+                day_cx - r_day, top_cy - r_day, day_cx + r_day, top_cy + r_day,
+                fill=circle_fill, outline="",
+            )
+        else:
+            num_color = number_color
         self.create_text(
-            cx, cy - px(4), text=str(d.day), anchor="center",
-            font=number_font, fill=number_color,
+            day_cx, top_cy, text=str(d.day), anchor="center",
+            font=number_font, fill=num_color,
         )
 
-        if info.shortened:
-            r = px(1.8)
-            sx = x1 - px(5)
-            sy = y0 + px(4)
-            self.create_oval(sx - r, sy - r, sx + r, sy + r, fill=SHORT, outline="")
+        if self._show_moon:
+            moon = self.app.moon_for(d)
+            if moon is not None:
+                r_m = max(2.2, self._lh_tiny * 0.30)
+                cx_m = x1 - self._hpad - r_m
+                lit, dark = moon_colors_for(fill)
+                draw_moon_icon(self, cx_m, top_cy, r_m, moon.elong, lit, dark)
+                self.create_text(
+                    cx_m - r_m - max(1.0, 0.8 * CAL_SCALE), top_cy,
+                    text=str(moon.lunar_day), anchor="e",
+                    font=cf["tiny"], fill=secondary,
+                )
 
-        dots = []
+        if self._show_sun:
+            sun = self.app.sun_for(d)
+            if sun is not None:
+                block_top = (y0 + self._vpad + self._line1_h
+                             + self._block_gap)
+                if sun.polar:
+                    mid = block_top + self._sun_h / 2.0
+                    r_s = max(1.8, self._lh_tiny * 0.24)
+                    self._draw_sun_icon(
+                        x0 + self._hpad + r_s * 1.5, mid, r_s, secondary)
+                    self.create_text(
+                        x1 - self._hpad, mid,
+                        text=("24 часа" if sun.polar == "day" else "0 часов"),
+                        anchor="e", font=cf["tiny"], fill=secondary,
+                    )
+                else:
+                    line_cy = lambda i: (block_top + i * self._lh_tiny
+                                         + self._lh_tiny / 2.0)
+                    for i, (mark, value) in enumerate((
+                        ("↑", sun.sunrise_text),
+                        ("↓", sun.sunset_text),
+                    )):
+                        cy = line_cy(i)
+                        self.create_text(
+                            x0 + self._hpad, cy, text=mark, anchor="w",
+                            font=cf["tiny"], fill=secondary,
+                        )
+                        self.create_text(
+                            x1 - self._hpad, cy, text=value, anchor="e",
+                            font=cf["tiny"], fill=secondary,
+                        )
+                    cy = line_cy(2)
+                    r_s = max(1.8, self._lh_tiny * 0.24)
+                    self._draw_sun_icon(
+                        x0 + self._hpad + r_s * 1.5, cy, r_s, secondary)
+                    self.create_text(
+                        x1 - self._hpad, cy, text=sun.day_length_short,
+                        anchor="e", font=cf["tiny"], fill=secondary,
+                    )
+
+        # Нижняя строка: подпись выделения слева, точки-маркеры справа.
+        line_cy = y1 - self._vpad - self._lh_label / 2.0
+        dots: list[str] = []
+        if info.shortened:
+            dots.append(SHORT)
         if self.app.notes.get(d):
             dots.append(NOTE)
         if self.app.reminders.get(d):
             dots.append(REMINDER)
+        dot_r = max(1.3, 1.5 * CAL_SCALE)
+        dot_gap = max(0.8, 1.0 * CAL_SCALE)
+        dot_step = 2 * dot_r + dot_gap
+        dots_w = 0.0
         if dots:
-            r = px(1.7)
+            dots_w = len(dots) * 2 * dot_r + (len(dots) - 1) * dot_gap
+            start_x = x1 - self._hpad - dots_w + dot_r
             for i, color in enumerate(dots):
-                x = x0 + px(4) + i * px(5)
-                y = y0 + px(4)
-                self.create_oval(x - r, y - r, x + r, y + r,
-                                 fill=color, outline="")
-
-        if highlight is not None and highlight.label:
-            label = highlight.label.replace("\n", " ").strip()
-            if label:
-                self.create_text(
-                    x0 + px(2), y1 - px(2), text=self._fit_label(label),
-                    anchor="sw", font=self.app.f["tiny"],
-                    fill=contrast_color(highlight_color or highlight.color),
+                dx = start_x + i * dot_step
+                self.create_oval(
+                    dx - dot_r, line_cy - dot_r, dx + dot_r, line_cy + dot_r,
+                    fill=color, outline="",
                 )
 
-    def _fit_label(self, label: str) -> str:
+        if highlight is not None and highlight.label:
+            label = " ".join(highlight.label.split())
+            if label:
+                avail = ((x1 - self._hpad) - (x0 + self._hpad)
+                         - (dots_w + 2.0 if dots else 0.0))
+                text = self._fit_label(label, avail)
+                if text:
+                    label_color = text_on_fill or contrast_color(
+                        highlight_color or fill or CARD)
+                    self.create_text(
+                        x0 + self._hpad, line_cy, text=text, anchor="w",
+                        font=cf["label"], fill=label_color,
+                    )
+
+    def _fit_label(self, label: str, max_width: float) -> str:
         """Обрезает подпись по ширине ячейки, добавляя многоточие."""
-        max_width = self._cell_w - px(5)
+        if max_width <= 0:
+            return ""
         if self._label_font.measure(label) <= max_width:
             return label
         while label and self._label_font.measure(label + "…") > max_width:
@@ -614,12 +814,16 @@ class MonthCard(tk.Canvas):
     # ---------- события ----------
 
     def _cell_at(self, x: int, y: int):
-        if y < self._grid_top or y >= self._grid_top + 6 * self._cell_h:
+        if not self._grid:
+            return None
+        if (y < self._grid_top - self._cell_gap
+                or y >= self._grid_top + 6 * self._row_h):
             return None
         col = int((x - self._pad) // self._cell_w)
-        row = int((y - self._grid_top) // self._cell_h)
+        row = int((y - self._grid_top) // self._row_h)
         if 0 <= row < 6 and 0 <= col < 7:
-            return self._grid[row][col]
+            if row < len(self._grid) and col < len(self._grid[row]):
+                return self._grid[row][col]
         return None
 
     def _on_click(self, event: tk.Event) -> None:
@@ -687,6 +891,15 @@ class MonthCard(tk.Canvas):
 
     def set_year(self, year: int) -> None:
         self.year = year
+        self._hover = None
+        self.redraw()
+
+    def refresh_layout(self) -> None:
+        """Пересчитывает размеры карточки (например, после смены шрифтов)."""
+        self.cf = self.app.cf
+        self._label_font = tkfont.Font(font=self.cf["label"])
+        self._calc_geometry()
+        self.configure(width=self.w, height=self.h)
         self._hover = None
         self.redraw()
 
@@ -868,6 +1081,38 @@ class DayDialog(tk.Toplevel):
         wrap = tk.Frame(body, bg=BG)
         wrap.pack(fill="both", expand=True, padx=px(20), pady=px(12))
 
+        astro_box = tk.Frame(wrap, bg=CARD)
+        astro_box.pack(fill="x", pady=(0, px(10)))
+        self.astro_sun_var = tk.StringVar()
+        self.astro_moon_var = tk.StringVar()
+        self.astro_loc_var = tk.StringVar()
+        astro_sun = tk.Label(
+            astro_box, textvariable=self.astro_sun_var, bg=CARD, fg=TEXT,
+            font=self.app.f["body"], anchor="w", justify="left",
+            wraplength=px(480),
+        )
+        astro_sun.pack(fill="x", padx=px(12), pady=(px(8), 0))
+        astro_moon = tk.Label(
+            astro_box, textvariable=self.astro_moon_var, bg=CARD, fg=TEXT,
+            font=self.app.f["body"], anchor="w", justify="left",
+            wraplength=px(480),
+        )
+        astro_moon.pack(fill="x", padx=px(12), pady=(px(3), 0))
+        astro_loc = tk.Label(
+            astro_box, textvariable=self.astro_loc_var, bg=CARD, fg=MUTED,
+            font=self.app.f["tiny"], anchor="w", justify="left",
+            wraplength=px(480),
+        )
+        astro_loc.pack(fill="x", padx=px(12), pady=(px(3), px(8)))
+
+        def _astro_configure(event, labels=(astro_sun, astro_moon, astro_loc)):
+            width = max(px(200), event.width - px(24))
+            for lbl in labels:
+                lbl.configure(wraplength=width)
+
+        astro_box.bind("<Configure>", _astro_configure)
+        self._refresh_astro()
+
         row = tk.Frame(wrap, bg=BG)
         row.pack(fill="x")
         tk.Label(
@@ -986,6 +1231,22 @@ class DayDialog(tk.Toplevel):
             add_row, text="Добавить", style="Accent.TButton",
             command=self._add_reminder,
         ).pack(side="right")
+
+    def _refresh_astro(self) -> None:
+        """Солнце, Луна и место расчёта в окне дня."""
+        if not hasattr(self, "astro_sun_var"):
+            return
+        sun = self.app.sun_for(self.date)
+        moon = self.app.moon_for(self.date)
+        self.astro_sun_var.set(
+            "Солнце: " + (sun.summary() if sun is not None else "нет данных"))
+        self.astro_moon_var.set(
+            "Луна: " + (moon.summary() if moon is not None else "нет данных"))
+        self.astro_loc_var.set(
+            "Место расчёта: " + geo_data.location_summary(self.app.location))
+
+    def refresh_astro(self) -> None:
+        self._refresh_astro()
 
     def _badge_colors(self) -> tuple[str, str]:
         info = self.info
@@ -1941,9 +2202,14 @@ class HelpWindow(tk.Toplevel):
     def _content(self) -> str:
         return f"""ВОЗМОЖНОСТИ
 
-• Календарь на 12 месяцев любого года (от 1 до 9999).
+• Календарь на 12 месяцев любого года (от 1 до 9999). Карточки и дни
+  без рамок, число колонок зависит от ширины окна.
+• В ячейках дней показываются восход и закат Солнца, долгота дня,
+  фаза Луны и лунный день. Блоки можно отключить в «Настройках»;
+  полная информация всегда есть в подсказке и окне дня.
 • При наведении на дату рядом с курсором появляется подсказка:
-  день недели, статус дня и часы, пометка, напоминания и выделение.
+  день недели, статус дня и часы, Солнце и Луна, пометка,
+  напоминания и выделение.
 • Клик по дню открывает окно заметки и напоминаний.
 • Группа дней выделяется правой кнопкой мыши (или протяжкой):
   задайте текстовую пометку и цвет ячеек. Цвет можно менять как для
@@ -1964,7 +2230,12 @@ class HelpWindow(tk.Toplevel):
   таймера есть название и пометка; отсчёт виден в окне и в трее.
 • Статистика: сколько времени работает компьютер, когда включён,
   сколько работала программа, число и длительность сессий.
-• Масштаб интерфейса 70–200 %: увеличивает календарь, шрифты и окна.
+• «Лунный календарь» (меню «Инструменты» и «Ещё»): сетка месяца с
+  фазой, лунным днём и освещённостью; для выбранного дня — знак
+  зодиака, возраст Луны, восход и заход Луны.
+• Масштаб интерфейса 70–200 %: размер шапки, меню, диалогов и окон.
+• Размер календаря 70–200 %: только карточки месяцев, ячейки и шрифты
+  календаря. Ниже 85 % включается компактный вид ячеек.
 • Темы оформления: светлая, тёмная и несколько цветовых схем —
   выбираются в «Настройки» → «Тема» или в меню «Настройки».
 • Автозапуск при входе в Windows и сворачивание в системный трей.
@@ -1996,10 +2267,39 @@ class HelpWindow(tk.Toplevel):
 • Особые нерабочие дни 2020–2021 гг. по отдельным указам
   (карантин и т.п.) в норму рабочего времени не включены.
 
+СОЛНЦЕ, ЛУНА И МЕСТО РАСЧЁТА
+
+• В ячейке дня: слева сверху число, справа — значок фазы Луны и номер
+  лунного дня; ниже — «↑ восход», «↓ закат» и «☀ долгота дня» (в
+  полярный день/ночь — «24 часа» или «0 часов»); внизу — подпись
+  выделения и точки пометок. В компактном режиме (размер календаря
+  ниже 85 %) солнце и Луна в ячейках скрываются.
+• Солнце: восход, закат и долгота дня по формулам NOAA. Луна: фаза,
+  освещённость, возраст, лунный день (от восхода Луны после новолуния),
+  тропический знак зодиака, восход и заход Луны. В высоких широтах,
+  где Луна может не восходить или не заходить, лунный день при
+  отсутствии восхода считается приближённо (это отмечено).
+• Место расчёта выбирается в «Настройках»: страна (Россия первой,
+  остальные по алфавиту) и город (население более 50 000); список
+  городов фильтруется вводом названия. Часовой пояс и летнее время
+  учитываются автоматически. Можно включить «Другое место» и ввести
+  широту, долготу и смещение UTC вручную.
+• По умолчанию — Москва. Без интернета: все расчёты и справочник
+  городов хранятся в программе.
+• Справочник городов: GeoNames (www.geonames.org), лицензия CC BY 4.0.
+
+ЛУННЫЙ КАЛЕНДАРЬ
+
+• Открывается из меню «Инструменты» или «Ещё».
+• Стрелки и список месяцев, поле года, кнопка «Сегодня»; клик по
+  дню показывает подробности внизу окна.
+• Для каждого дня: векторный значок фазы, лунный день, освещённость.
+
 ДАННЫЕ
 
 • База SQLite, контакты и настройки лежат рядом с exe-файлом:
   {DB_PATH}
+• Справочник городов (cities_data.json.gz) лежит рядом с программой.
 • Для переноса данных достаточно скопировать папку с программой.
 • Кнопка «Открыть папку данных» есть в «Настройках» и меню «Файл».
 
@@ -2010,7 +2310,9 @@ class HelpWindow(tk.Toplevel):
 • Ctrl+P — телефонная книга
 • Ctrl+Shift+T — секундомер и таймеры
 • Ctrl+, — настройки
-• Ctrl++ / Ctrl+− — увеличить / уменьшить масштаб
+• Ctrl++ / Ctrl+− — увеличить / уменьшить масштаб интерфейса
+• Ctrl+Alt++ / Ctrl+Alt+− — увеличить / уменьшить календарь
+• Ctrl + колесо мыши над календарём — размер календаря
 • F1 — эта справка
 • ← / → — предыдущий / следующий год
 • Ctrl+S — сохранить заметку в окне дня
@@ -2020,6 +2322,386 @@ class HelpWindow(tk.Toplevel):
     def _close(self) -> None:
         save_geometry(self, self.app.db, "help")
         self.app.help_window = None
+        self.destroy()
+
+
+class MoonWindow(tk.Toplevel):
+    """Лунный календарь: фазы, лунные дни, знаки зодиака, восход и заход Луны."""
+
+    def __init__(self, app: "CalendarApp"):
+        super().__init__(app.root)
+        self.app = app
+        today = date.today()
+        self.year = today.year
+        self.month = today.month
+        self.selected = today
+        self._hover: date | None = None
+        self._cell_w = px(102)
+        self._cell_h = px(62)
+        self._astro_year = None
+        self.title("Лунный календарь")
+        self.configure(bg=BG)
+        self.transient(app.root)
+        self.minsize(px(700), px(560))
+        restore_geometry(self, app.db, "moon", px(800), px(700),
+                         px(700), px(560))
+        track_geometry(self, app.db, "moon")
+        self.year_var = tk.StringVar(value=str(self.year))
+        self.month_var = tk.StringVar(value=MONTHS_NOM[self.month - 1])
+        self.loc_var = tk.StringVar()
+        self.detail_title_var = tk.StringVar()
+        self.detail_phase_var = tk.StringVar()
+        self.detail_day_var = tk.StringVar()
+        self.detail_zodiac_var = tk.StringVar()
+        self.detail_rise_var = tk.StringVar()
+        self.detail_sun_var = tk.StringVar()
+        self._build()
+        self.refresh()
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", lambda _e: self._close())
+
+    # ---------- интерфейс ----------
+
+    def _build(self) -> None:
+        f = self.app.f
+        header = tk.Frame(self, bg=CARD)
+        header.pack(side="top", fill="x")
+        inner = tk.Frame(header, bg=CARD)
+        inner.pack(fill="x", padx=px(20), pady=px(12))
+        left = tk.Frame(inner, bg=CARD)
+        left.pack(side="left")
+        tk.Label(
+            left, text="Лунный календарь", bg=CARD, fg=TEXT,
+            font=f["title"], anchor="w",
+        ).pack(anchor="w")
+        tk.Label(
+            left, text="фазы Луны, лунные дни, знак зодиака, восход и заход",
+            bg=CARD, fg=MUTED, font=f["subtitle"], anchor="w",
+        ).pack(anchor="w")
+        tk.Label(
+            inner, textvariable=self.loc_var, bg=CARD, fg=MUTED,
+            font=f["tiny"], anchor="e", justify="right",
+            wraplength=px(340),
+        ).pack(side="right", anchor="e")
+
+        tk.Frame(self, bg=BORDER, height=1).pack(side="top", fill="x")
+
+        footer = tk.Frame(self, bg=CARD)
+        footer.pack(side="bottom", fill="x")
+        tk.Frame(footer, bg=BORDER, height=1).pack(side="top", fill="x")
+        fbtn = tk.Frame(footer, bg=CARD)
+        fbtn.pack(fill="x", padx=px(20), pady=px(10))
+        tk.Label(
+            fbtn, text="Клик по дню — подробности внизу окна.",
+            bg=CARD, fg=MUTED, font=f["tiny"],
+        ).pack(side="left")
+        ttk.Button(
+            fbtn, text="Закрыть", style="Accent.TButton", command=self._close,
+        ).pack(side="right")
+
+        body = tk.Frame(self, bg=BG)
+        body.pack(side="top", fill="both", expand=True, padx=px(16),
+                  pady=px(10))
+
+        nav = tk.Frame(body, bg=BG)
+        nav.pack(fill="x", pady=(0, px(8)))
+        ttk.Button(
+            nav, text="‹", style="Ghost.TButton", width=2,
+            command=lambda: self._shift_month(-1),
+        ).pack(side="left")
+        self.month_combo = ttk.Combobox(
+            nav, textvariable=self.month_var, values=MONTHS_NOM,
+            state="readonly", width=12, font=f["body"],
+        )
+        self.month_combo.pack(side="left", padx=px(4))
+        self.month_combo.bind("<<ComboboxSelected>>",
+                              lambda _e: self._on_month_selected())
+        ttk.Button(
+            nav, text="›", style="Ghost.TButton", width=2,
+            command=lambda: self._shift_month(1),
+        ).pack(side="left")
+        tk.Label(nav, text="Год", bg=BG, fg=MUTED,
+                 font=f["tiny"]).pack(side="left", padx=(px(14), px(2)))
+        self.year_entry = ttk.Entry(
+            nav, textvariable=self.year_var, width=6, justify="center",
+            font=f["body_bold"],
+        )
+        self.year_entry.pack(side="left")
+        self.year_entry.bind("<Return>", lambda _e: self._apply_year())
+        self.year_entry.bind("<FocusOut>", lambda _e: self._apply_year())
+        self.year_entry.bind("<FocusIn>",
+                             lambda _e: self.year_entry.select_range(0, "end"))
+        self.year_entry.bind(
+            "<Escape>",
+            lambda _e: (self.year_var.set(str(self.year)), "break")[1])
+        ttk.Button(
+            nav, text="Сегодня", style="Ghost.TButton",
+            command=self._go_today,
+        ).pack(side="right")
+
+        self.grid_canvas = tk.Canvas(
+            body, bg=BG, width=7 * self._cell_w, height=6 * self._cell_h,
+            highlightthickness=0, bd=0,
+        )
+        self.grid_canvas.pack(anchor="n")
+        self.grid_canvas.bind("<Button-1>", self._on_click)
+        self.grid_canvas.bind("<Motion>", self._on_motion)
+        self.grid_canvas.bind("<Leave>", self._on_leave)
+
+        details = tk.Frame(body, bg=CARD)
+        details.pack(fill="x", pady=(px(8), 0))
+        d_inner = tk.Frame(details, bg=CARD)
+        d_inner.pack(fill="x", padx=px(14), pady=px(10))
+        self.detail_canvas = tk.Canvas(
+            d_inner, bg=CARD, width=px(84), height=px(84),
+            highlightthickness=0, bd=0,
+        )
+        self.detail_canvas.pack(side="left")
+        d_right = tk.Frame(d_inner, bg=CARD)
+        d_right.pack(side="left", fill="x", expand=True, padx=(px(12), 0))
+        self._detail_text_labels = []
+        specs = (
+            (self.detail_title_var, "body_bold", TEXT, 0),
+            (self.detail_phase_var, "body", TEXT, px(2)),
+            (self.detail_day_var, "body", TEXT, 0),
+            (self.detail_zodiac_var, "body", TEXT, 0),
+            (self.detail_rise_var, "body", TEXT, px(2)),
+            (self.detail_sun_var, "tiny", MUTED, px(4)),
+        )
+        for var, font_key, color, pady in specs:
+            lbl = tk.Label(
+                d_right, textvariable=var, bg=CARD, fg=color,
+                font=f[font_key], anchor="w", justify="left",
+                wraplength=px(560),
+            )
+            lbl.pack(fill="x", pady=(pady, 0))
+            self._detail_text_labels.append(lbl)
+        self._static_note = tk.Label(
+            d_right,
+            text="Лунный день считается от восхода Луны после новолуния; "
+                 "в высоких широтах без восхода Луны — приближённо.",
+            bg=CARD, fg=MUTED, font=f["tiny"], anchor="w", justify="left",
+            wraplength=px(560),
+        )
+        self._static_note.pack(fill="x", pady=(px(4), 0))
+
+        def _wrap(event):
+            width = max(px(220), event.width - px(16))
+            for lbl in self._detail_text_labels + [self._static_note]:
+                lbl.configure(wraplength=width)
+
+        d_right.bind("<Configure>", _wrap)
+
+    # ---------- данные ----------
+
+    def _astro(self) -> "astro.AstroYear":
+        return astro.compute_year(self.year, self.app.location)
+
+    def refresh(self) -> None:
+        """Обновляет окно (например, после смены места расчёта)."""
+        if not self.winfo_exists():
+            return
+        self._astro_year = self._astro()
+        self.loc_var.set("Место расчёта: "
+                         + geo_data.location_summary(self.app.location))
+        self.year_var.set(str(self.year))
+        self.month_var.set(MONTHS_NOM[self.month - 1])
+        self._redraw_grid()
+        self._update_details()
+
+    def _period_dates(self) -> list[date]:
+        _, last = pycalendar.monthrange(self.year, self.month)
+        return [date(self.year, self.month, day)
+                for day in range(1, last + 1)]
+
+    # ---------- сетка месяца ----------
+
+    def _redraw_grid(self) -> None:
+        c = self.grid_canvas
+        c.delete("all")
+        if self._astro_year is None:
+            self._astro_year = self._astro()
+        ay = self._astro_year
+        today = date.today()
+        first_wd = pycalendar.monthrange(self.year, self.month)[0]
+        gap = px(3)
+        f = self.app.f
+        for d in self._period_dates():
+            idx = first_wd + d.day - 1
+            col = idx % 7
+            row = idx // 7
+            x0 = col * self._cell_w + gap / 2.0
+            x1 = (col + 1) * self._cell_w - gap / 2.0
+            y0 = row * self._cell_h + gap / 2.0
+            y1 = (row + 1) * self._cell_h - gap / 2.0
+            selected = d == self.selected
+            hovered = d == self._hover and not selected
+            is_today = d == today
+            if selected:
+                fill = ACCENT
+                primary = contrast_color(ACCENT)
+                secondary = "#e0ecff" if primary == "#ffffff" else MUTED
+            elif hovered:
+                fill = GHOST_ACTIVE
+                primary = ACCENT_DARK if is_today else TEXT
+                secondary = MUTED
+            elif is_today:
+                fill = ACCENT_SOFT
+                primary = ACCENT_DARK
+                secondary = ACCENT_DARK
+            else:
+                fill = CARD
+                primary = TEXT
+                secondary = MUTED
+            rounded_rect(c, x0, y0, x1, y1, px(6), fill=fill, outline="")
+            moon = ay.moon.get(d)
+            c.create_text(
+                x0 + px(7), y0 + px(5), text=str(d.day), anchor="nw",
+                font=f["body_bold"], fill=primary,
+            )
+            if moon is None:
+                continue
+            r_m = px(8.5)
+            lit, dark = moon_colors_for(fill)
+            draw_moon_icon(c, x1 - px(8) - r_m, y0 + px(8) + r_m, r_m,
+                           moon.elong, lit, dark)
+            c.create_text(
+                x0 + px(7), y0 + px(24), text=moon.phase_name, anchor="nw",
+                font=f["tiny"], fill=secondary,
+            )
+            c.create_text(
+                x0 + px(7), y1 - px(5),
+                text=f"{moon.lunar_day}-й л.д. · {moon.illum_text}",
+                anchor="sw", font=f["tiny"], fill=secondary,
+            )
+
+    def _date_at(self, x: int, y: int) -> date | None:
+        col = int(x // self._cell_w)
+        row = int(y // self._cell_h)
+        if not (0 <= col < 7 and 0 <= row < 6):
+            return None
+        first_wd = pycalendar.monthrange(self.year, self.month)[0]
+        day = row * 7 + col - first_wd + 1
+        _, last = pycalendar.monthrange(self.year, self.month)
+        if 1 <= day <= last:
+            return date(self.year, self.month, day)
+        return None
+
+    # ---------- подробности ----------
+
+    def _update_details(self) -> None:
+        if self._astro_year is None:
+            return
+        d = self.selected
+        ay = self._astro_year
+        moon = ay.moon.get(d)
+        sun = ay.sun.get(d)
+        self.detail_title_var.set(
+            f"{d.day} {MONTHS_GEN[d.month - 1]} {d.year} · "
+            f"{WEEKDAYS_FULL[d.weekday()]}")
+        if moon is not None:
+            self.detail_phase_var.set(
+                f"Фаза: {moon.phase_name} · освещённость {moon.illum_text}")
+            self.detail_day_var.set(
+                f"{moon.day_text[:1].upper() + moon.day_text[1:]} · "
+                f"возраст Луны {moon.age_days:.1f} сут.")
+            self.detail_zodiac_var.set(
+                f"Знак зодиака: {moon.zodiac_text}")
+            if moon.rise_state == "always_up":
+                rise = "Луна не заходит — всё время выше горизонта"
+            elif moon.rise_state == "always_down":
+                rise = "Луна не восходит — всё время ниже горизонта"
+            else:
+                rise = (f"Восход Луны {moon.moonrise_text} · "
+                        f"заход {moon.moonset_text}")
+            self.detail_rise_var.set(rise)
+        else:
+            self.detail_phase_var.set("Фаза: нет данных")
+            self.detail_day_var.set("")
+            self.detail_zodiac_var.set("")
+            self.detail_rise_var.set("")
+        self.detail_sun_var.set(
+            "Солнце: " + (sun.summary() if sun is not None else "нет данных"))
+
+        c = self.detail_canvas
+        c.delete("all")
+        cw, ch = px(84), px(84)
+        r = px(30)
+        lit, dark = moon_colors_for(CARD)
+        if moon is not None:
+            draw_moon_icon(c, cw / 2.0, ch / 2.0, r, moon.elong, lit, dark)
+
+    # ---------- навигация ----------
+
+    def _apply_period(self, year: int, month: int) -> None:
+        year = max(1, min(9999, int(year)))
+        month = max(1, min(12, int(month)))
+        _, last = pycalendar.monthrange(year, month)
+        self.year, self.month = year, month
+        self.selected = date(year, month, min(self.selected.day, last))
+        self._hover = None
+        self.refresh()
+
+    def _shift_month(self, delta: int) -> None:
+        month = self.month + delta
+        year = self.year
+        while month < 1:
+            month += 12
+            year -= 1
+        while month > 12:
+            month -= 12
+            year += 1
+        self._apply_period(year, month)
+
+    def _on_month_selected(self) -> None:
+        try:
+            month = list(MONTHS_NOM).index(self.month_var.get()) + 1
+        except ValueError:
+            month = self.month
+        self._apply_period(self.year, month)
+
+    def _apply_year(self) -> None:
+        raw = self.year_var.get().strip()
+        try:
+            year = int(raw)
+        except ValueError:
+            year = -1
+        if not (1 <= year <= 9999):
+            self.year_var.set(str(self.year))
+            return
+        if year != self.year:
+            self._apply_period(year, self.month)
+        else:
+            self.year_var.set(str(self.year))
+
+    def _go_today(self) -> None:
+        today = date.today()
+        self.selected = today
+        self._apply_period(today.year, today.month)
+
+    def _on_click(self, event: tk.Event) -> None:
+        d = self._date_at(event.x, event.y)
+        if d is not None:
+            self.selected = d
+            self._redraw_grid()
+            self._update_details()
+
+    def _on_motion(self, event: tk.Event) -> None:
+        d = self._date_at(event.x, event.y)
+        if d != self._hover:
+            self._hover = d
+            self.grid_canvas.configure(cursor="hand2" if d else "")
+            self._redraw_grid()
+
+    def _on_leave(self, _event: tk.Event) -> None:
+        if self._hover is not None:
+            self._hover = None
+            self.grid_canvas.configure(cursor="")
+            self._redraw_grid()
+
+    def _close(self) -> None:
+        save_geometry(self, self.app.db, "moon")
+        self.app.moon_window = None
         self.destroy()
 
 
@@ -2789,7 +3471,7 @@ class ToolsWindow(tk.Toplevel):
 
 
 class SettingsWindow(tk.Toplevel):
-    """Масштаб интерфейса, автозапуск и поведение при закрытии."""
+    """Настройки: масштабы, календарь, место расчёта, автозапуск и тема."""
 
     def __init__(self, app: "CalendarApp"):
         super().__init__(app.root)
@@ -2797,25 +3479,92 @@ class SettingsWindow(tk.Toplevel):
         self.title("Настройки")
         self.configure(bg=BG)
         self.transient(app.root)
-        self.resizable(False, False)
-        restore_geometry(self, app.db, "settings", px(620), px(500),
-                         px(560), px(430))
+        self.minsize(px(600), px(480))
+        restore_geometry(self, app.db, "settings", px(700), px(740),
+                         px(600), px(480))
         track_geometry(self, app.db, "settings")
-        self.scale_var = tk.StringVar(value=str(int(USER_SCALE * 100)))
+
+        self.scale_var = tk.StringVar(value=str(int(round(USER_SCALE * 100))))
+        cal_percent = int(round(CAL_USER_SCALE * 100))
+        self.cal_scale_var = tk.StringVar(value=str(cal_percent))
         self.autostart_var = tk.BooleanVar(value=autostart.is_enabled())
         self.tray_var = tk.BooleanVar(
             value=app.db.get_setting("close_to_tray", "1") == "1")
+        self.theme_var = tk.StringVar(value=self.app.theme or "light")
+        self.sun_var = tk.BooleanVar(value=bool(app.show_sun_cells))
+        self.moon_var = tk.BooleanVar(value=bool(app.show_moon_cells))
+
+        self._countries = geo_data.countries()
+        self._country_names = [c.name for c in self._countries]
+        self._code_by_name = {c.name: c.code for c in self._countries}
+        self._name_by_code = {c.code: c.name for c in self._countries}
+        self._country_code = "RU"
+        self._current_city = None
+        self._filtered_cities: list = []
+        self._loading = True
+
+        loc = app.location
+        code = loc.country if geo_data.get_country(loc.country) else (
+            "RU" if geo_data.get_country("RU") else
+            (self._countries[0].code if self._countries else "RU"))
+        self._country_code = code
+        self.country_var = tk.StringVar(value=self._name_by_code.get(code, ""))
+        self.city_var = tk.StringVar()
+        self.custom_var = tk.BooleanVar(value=bool(loc.custom))
+        self.lat_var = tk.StringVar(value=f"{loc.lat:.4f}")
+        self.lon_var = tk.StringVar(value=f"{loc.lon:.4f}")
+        self.offset_var = tk.StringVar(value=str(int(loc.utc_offset_min)))
+        self.loc_preview_var = tk.StringVar()
+
         self._build()
+        self._load_location_into_ui(loc)
+        self._loading = False
+        self._update_preview()
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.bind("<Escape>", lambda _e: self._close())
 
+    # ---------- прокрутка ----------
+
+    def _on_mousewheel(self, event: tk.Event):
+        try:
+            region = self.body_canvas.bbox("all")
+            if region and region[3] > self.body_canvas.winfo_height():
+                if getattr(event, "num", None) == 4:
+                    step = -1
+                elif getattr(event, "num", None) == 5:
+                    step = 1
+                else:
+                    step = -1 if event.delta > 0 else 1
+                self.body_canvas.yview_scroll(step, "units")
+        except tk.TclError:
+            pass
+        return "break"
+
+    # ---------- интерфейс ----------
+
+    def _card(self, parent, title: str, subtitle: str = "") -> tk.Frame:
+        box = tk.Frame(parent, bg=CARD)
+        box.pack(fill="x", pady=(0, px(8)))
+        tk.Label(
+            box, text=title, bg=CARD, fg=TEXT,
+            font=self.app.f["body_bold"], anchor="w",
+        ).pack(anchor="w", padx=px(14), pady=(px(10), 0))
+        if subtitle:
+            tk.Label(
+                box, text=subtitle, bg=CARD, fg=MUTED,
+                font=self.app.f["tiny"], anchor="w", justify="left",
+                wraplength=px(580),
+            ).pack(anchor="w", padx=px(14), pady=(px(1), 0))
+        return box
+
     def _build(self) -> None:
+        f = self.app.f
         header = tk.Frame(self, bg=CARD)
         header.pack(side="top", fill="x")
         inner = tk.Frame(header, bg=CARD)
         inner.pack(fill="x", padx=px(20), pady=px(14))
         tk.Label(inner, text="Настройки", bg=CARD, fg=TEXT,
-                 font=self.app.f["title"]).pack(side="left")
+                 font=f["title"]).pack(side="left")
         tk.Frame(self, bg=BORDER, height=1).pack(side="top", fill="x")
 
         footer = tk.Frame(self, bg=CARD)
@@ -2829,107 +3578,461 @@ class SettingsWindow(tk.Toplevel):
                    command=self._close).pack(side="right", padx=(0, px(8)))
 
         body = tk.Frame(self, bg=BG)
-        body.pack(fill="both", expand=True, padx=px(16), pady=px(12))
+        body.pack(fill="both", expand=True)
+        self.body_canvas = tk.Canvas(
+            body, bg=BG, highlightthickness=0, bd=0,
+            yscrollincrement=px(24),
+        )
+        sb = ttk.Scrollbar(body, orient="vertical",
+                           command=self.body_canvas.yview)
+        sb.pack(side="right", fill="y")
+        self.body_canvas.pack(side="left", fill="both", expand=True)
+        self._inner_id = self.body_canvas.create_window(
+            (0, 0), window=tk.Frame(self.body_canvas, bg=BG), anchor="nw")
+        canvas_inner = self.nametowidget(self.body_canvas.itemcget(
+            self._inner_id, "window"))
+        canvas_inner.bind(
+            "<Configure>",
+            lambda _e: self.body_canvas.configure(
+                scrollregion=self.body_canvas.bbox("all")))
+        self.body_canvas.bind(
+            "<Configure>",
+            lambda e: self.body_canvas.itemconfigure(self._inner_id, width=e.width))
+        self.bind("<MouseWheel>", self._on_mousewheel)
+        self.bind("<Button-4>", self._on_mousewheel)
+        self.bind("<Button-5>", self._on_mousewheel)
 
-        scale_box = tk.Frame(body, bg=CARD)
-        scale_box.pack(fill="x", pady=(0, px(8)))
-        tk.Label(scale_box, text="Масштаб интерфейса", bg=CARD, fg=TEXT,
-                 font=self.app.f["body_bold"]).pack(
-            anchor="w", padx=px(14), pady=(px(10), 0))
-        tk.Label(scale_box, text="Размер календаря, шрифтов и всех окон. "
-                                 "Можно менять клавишами Ctrl + / Ctrl −.",
-                 bg=CARD, fg=MUTED, font=self.app.f["tiny"]).pack(
-            anchor="w", padx=px(14))
+        content = tk.Frame(canvas_inner, bg=BG)
+        content.pack(fill="both", expand=True, padx=px(16), pady=px(12))
+
+        # --- Масштаб интерфейса ---
+        scale_box = self._card(
+            content, "Масштаб интерфейса",
+            "Размер шапки, меню, диалогов и остальных окон. "
+            "Календарь настраивается отдельно ниже. Ctrl + / Ctrl −.")
         row = tk.Frame(scale_box, bg=CARD)
-        row.pack(anchor="w", padx=px(14), pady=px(8))
-        values = ["70", "80", "90", "100", "110", "120", "130", "140",
-                  "150", "160", "175", "200"]
+        row.pack(anchor="w", padx=px(14), pady=(px(6), px(10)))
+        ui_values = ["70", "80", "90", "100", "110", "120", "130", "140",
+                     "150", "160", "175", "200"]
+        if self.scale_var.get() not in ui_values:
+            ui_values = sorted(set(ui_values + [self.scale_var.get()]), key=int)
         self.scale_combo = ttk.Combobox(
-            row, textvariable=self.scale_var, values=values,
+            row, textvariable=self.scale_var, values=ui_values,
             width=6, state="readonly",
         )
         self.scale_combo.pack(side="left")
         tk.Label(row, text="%", bg=CARD, fg=MUTED,
-                 font=self.app.f["body"]).pack(side="left", padx=(px(4), 0))
+                 font=f["body"]).pack(side="left", padx=(px(4), 0))
 
-        tray_box = tk.Frame(body, bg=CARD)
-        tray_box.pack(fill="x", pady=(0, px(8)))
-        tk.Label(tray_box, text="Запуск и трей", bg=CARD, fg=TEXT,
-                 font=self.app.f["body_bold"]).pack(
-            anchor="w", padx=px(14), pady=(px(10), 0))
+        # --- Размер календаря и состав ячейки ---
+        cal_box = self._card(
+            content, "Размер календаря",
+            "Размер карточек месяцев, ячеек и шрифтов календаря. "
+            "Не зависит от масштаба интерфейса. Меняется здесь, клавишами "
+            "Ctrl+Alt++ / Ctrl+Alt+− или колесом мыши с зажатым Ctrl над "
+            "календарём.")
+        cal_row = tk.Frame(cal_box, bg=CARD)
+        cal_row.pack(anchor="w", padx=px(14), pady=(px(6), px(4)))
+        cal_values = ["70", "80", "90", "100", "110", "120", "130", "140",
+                      "150", "160", "175", "200"]
+        if self.cal_scale_var.get() not in cal_values:
+            cal_values = sorted(set(cal_values + [self.cal_scale_var.get()]),
+                                key=int)
+        self.cal_scale_combo = ttk.Combobox(
+            cal_row, textvariable=self.cal_scale_var, values=cal_values,
+            width=6, state="readonly",
+        )
+        self.cal_scale_combo.pack(side="left")
+        tk.Label(cal_row, text="%", bg=CARD, fg=MUTED,
+                 font=f["body"]).pack(side="left", padx=(px(4), 0))
+        tk.Label(
+            cal_box,
+            text="Ниже 85 % включаются компактные ячейки: солнце и Луна "
+                 "остаются в подсказке, окне дня, строке состояния и "
+                 "«Лунном календаре».",
+            bg=CARD, fg=MUTED, font=f["tiny"], anchor="w", justify="left",
+            wraplength=px(580),
+        ).pack(anchor="w", padx=px(14), pady=(0, px(2)))
+        for text, var in (
+            ("Показывать восход, закат и долготу дня в ячейках", self.sun_var),
+            ("Показывать фазу Луны и лунный день в ячейках", self.moon_var),
+        ):
+            tk.Checkbutton(
+                cal_box, text=text, variable=var, bg=CARD, fg=TEXT,
+                activebackground=CARD, selectcolor=ACCENT_SOFT,
+                font=f["body"], anchor="w",
+            ).pack(fill="x", padx=px(10), pady=(0, 0))
+        tk.Frame(cal_box, bg=CARD, height=px(6)).pack()
+
+        # --- Место расчёта ---
+        loc_box = self._card(
+            content, "Место расчёта солнца и Луны",
+            "Восход, закат, долгота дня, фазы Луны, лунные дни и знак "
+            "зодиака считаются для выбранного места. Россия — первой в "
+            "списке стран, остальные страны — по алфавиту.")
+        crow = tk.Frame(loc_box, bg=CARD)
+        crow.pack(fill="x", padx=px(14), pady=(px(8), px(2)))
+        tk.Label(crow, text="Страна", bg=CARD, fg=MUTED,
+                 font=f["tiny"], width=8, anchor="w").pack(side="left")
+        self.country_combo = ttk.Combobox(
+            crow, textvariable=self.country_var, values=self._country_names,
+            state="readonly", width=32, font=f["body"],
+        )
+        self.country_combo.pack(side="left")
+        self.country_combo.bind("<<ComboboxSelected>>",
+                                lambda _e: self._on_country_selected())
+
+        city_row = tk.Frame(loc_box, bg=CARD)
+        city_row.pack(fill="x", padx=px(14), pady=(px(4), px(2)))
+        tk.Label(city_row, text="Город", bg=CARD, fg=MUTED,
+                 font=f["tiny"], width=8, anchor="w").pack(side="left")
+        self.city_combo = ttk.Combobox(
+            city_row, textvariable=self.city_var, values=[],
+            state="normal", width=46, font=f["body"], height=18,
+        )
+        self.city_combo.pack(side="left")
+        self.city_combo.bind("<KeyRelease>", self._on_city_key)
+        self.city_combo.bind("<<ComboboxSelected>>",
+                             lambda _e: self._on_city_selected())
+        self.city_combo.bind("<Return>", lambda _e: self._on_city_entered())
+        tk.Label(
+            loc_box,
+            text="Начните вводить название города — список отфильтруется. "
+                 "Можно выбрать город из раскрывающегося списка.",
+            bg=CARD, fg=MUTED, font=f["tiny"], anchor="w",
+        ).pack(anchor="w", padx=px(14), pady=(0, px(4)))
+
+        self.loc_preview = tk.Label(
+            loc_box, textvariable=self.loc_preview_var, bg=CARD, fg=ACCENT_DARK,
+            font=f["body_bold"], anchor="w", justify="left",
+            wraplength=px(580),
+        )
+        self.loc_preview.pack(anchor="w", padx=px(14), pady=(0, px(6)))
+
+        tk.Checkbutton(
+            loc_box,
+            text="Другое место — ввести широту, долготу и часовой пояс вручную",
+            variable=self.custom_var, command=self._on_custom_toggle,
+            bg=CARD, fg=TEXT, activebackground=CARD, selectcolor=ACCENT_SOFT,
+            font=f["body"], anchor="w",
+        ).pack(fill="x", padx=px(10))
+        man_row = tk.Frame(loc_box, bg=CARD)
+        man_row.pack(fill="x", padx=px(14), pady=(px(4), px(2)))
+        tk.Label(man_row, text="Широта", bg=CARD, fg=MUTED,
+                 font=f["tiny"]).pack(side="left")
+        self.lat_entry = ttk.Entry(
+            man_row, textvariable=self.lat_var, width=9,
+            font=f["body"], justify="center")
+        self.lat_entry.pack(side="left", padx=(px(4), px(12)))
+        tk.Label(man_row, text="Долгота", bg=CARD, fg=MUTED,
+                 font=f["tiny"]).pack(side="left")
+        self.lon_entry = ttk.Entry(
+            man_row, textvariable=self.lon_var, width=9,
+            font=f["body"], justify="center")
+        self.lon_entry.pack(side="left", padx=(px(4), px(12)))
+        tk.Label(man_row, text="UTC, мин", bg=CARD, fg=MUTED,
+                 font=f["tiny"]).pack(side="left")
+        self.offset_entry = ttk.Entry(
+            man_row, textvariable=self.offset_var, width=6,
+            font=f["body"], justify="center")
+        self.offset_entry.pack(side="left", padx=(px(4), 0))
+        for entry in (self.lat_entry, self.lon_entry, self.offset_entry):
+            entry.bind("<KeyRelease>", lambda _e: self._on_manual_changed())
+        tk.Label(
+            loc_box,
+            text="Широта от −90 до 90, долгота от −180 до 180; смещение UTC "
+                 "в минутах: 180 = UTC+3, −300 = UTC−5. Для городов из "
+                 "справочника часовой пояс и летнее время учитываются "
+                 "автоматически (база IANA).",
+            bg=CARD, fg=MUTED, font=f["tiny"], anchor="w", justify="left",
+            wraplength=px(580),
+        ).pack(anchor="w", padx=px(14), pady=(px(2), px(2)))
+        tk.Label(
+            loc_box,
+            text="Города: GeoNames (CC BY 4.0), население более 50 000.",
+            bg=CARD, fg=MUTED, font=f["tiny"], anchor="w",
+        ).pack(anchor="w", padx=px(14), pady=(0, px(10)))
+
+        # --- Запуск и трей ---
+        tray_box = self._card(content, "Запуск и трей")
         tk.Checkbutton(
             tray_box, text="Запускать при входе в Windows (свёрнутым в трей)",
             variable=self.autostart_var, bg=CARD, fg=TEXT,
             activebackground=CARD, selectcolor=ACCENT_SOFT,
-            font=self.app.f["body"], anchor="w",
+            font=f["body"], anchor="w",
         ).pack(fill="x", padx=px(10), pady=(px(4), 0))
         tk.Checkbutton(
             tray_box, text="При закрытии окна сворачивать в системный трей",
             variable=self.tray_var, bg=CARD, fg=TEXT,
             activebackground=CARD, selectcolor=ACCENT_SOFT,
-            font=self.app.f["body"], anchor="w",
+            font=f["body"], anchor="w",
         ).pack(fill="x", padx=px(10), pady=(px(2), px(8)))
 
-        theme_box = tk.Frame(body, bg=CARD)
-        theme_box.pack(fill="x", pady=(0, px(8)))
-        tk.Label(theme_box, text="Тема", bg=CARD, fg=TEXT,
-                 font=self.app.f["body_bold"]).pack(
-            anchor="w", padx=px(14), pady=(px(10), 0))
-        tk.Label(theme_box, text="Цветовая схема интерфейса.",
-                 bg=CARD, fg=MUTED, font=self.app.f["tiny"]).pack(
-            anchor="w", padx=px(14))
+        # --- Тема ---
+        theme_box = self._card(content, "Тема", "Цветовая схема интерфейса.")
         theme_row = tk.Frame(theme_box, bg=CARD)
-        theme_row.pack(anchor="w", padx=px(14), pady=px(8))
-        self.theme_var = tk.StringVar(value=self.app.theme or "light")
+        theme_row.pack(anchor="w", padx=px(14), pady=(px(6), px(10)))
         self.theme_combo = ttk.Combobox(
             theme_row, textvariable=self.theme_var, values=theme_names(),
-            width=18, state="readonly", font=self.app.f["body"],
+            width=18, state="readonly", font=f["body"],
         )
         self.theme_combo.pack(side="left")
-        tk.Label(theme_row, text=f"Текущая тема: {theme_display(self.theme or 'light')}",
-                 bg=CARD, fg=MUTED, font=self.app.f["tiny"]).pack(
+        tk.Label(theme_row,
+                 text=f"Текущая тема: {theme_display(self.app.theme or 'light')}",
+                 bg=CARD, fg=MUTED, font=f["tiny"]).pack(
             side="left", padx=(px(8), 0))
 
-        data_box = tk.Frame(body, bg=CARD)
-        data_box.pack(fill="x")
-        tk.Label(data_box, text="Папка данных", bg=CARD, fg=TEXT,
-                 font=self.app.f["body_bold"]).pack(
-            anchor="w", padx=px(14), pady=(px(10), 0))
+        # --- Папка данных ---
+        data_box = self._card(content, "Папка данных")
         tk.Label(data_box, text=str(data_dir()), bg=CARD, fg=MUTED,
-                 font=self.app.f["tiny"], wraplength=px(540),
-                 justify="left").pack(anchor="w", padx=px(14), pady=(0, px(4)))
+                 font=f["tiny"], wraplength=px(580),
+                 justify="left").pack(anchor="w", padx=px(14), pady=(px(2), px(2)))
         tk.Label(data_box, text="Здесь лежат calendar.db, контакты и настройки — "
                                "рядом с exe-файлом.",
-                 bg=CARD, fg=MUTED, font=self.app.f["tiny"]).pack(
+                 bg=CARD, fg=MUTED, font=f["tiny"]).pack(
             anchor="w", padx=px(14))
         ttk.Button(data_box, text="Открыть папку", style="Ghost.TButton",
                    command=lambda: open_path(data_dir())).pack(
             anchor="w", padx=px(14), pady=px(10))
         if not autostart.is_enabled() and sys.platform != "win32":
             tk.Label(data_box, text="Автозапуск доступен только в Windows.",
-                     bg=CARD, fg=RED, font=self.app.f["tiny"]).pack(
+                     bg=CARD, fg=RED, font=f["tiny"]).pack(
                 anchor="w", padx=px(14), pady=(0, px(8)))
+
+    # ---------- логика места ----------
+
+    def _populate_cities(self, city=None, query: str = "") -> None:
+        cities = geo_data.filter_cities(self._country_code, query)
+        self._filtered_cities = cities
+        labels = [c.full_label() for c in cities]
+        self.city_combo.configure(values=labels)
+        if city is not None and not query:
+            self.city_var.set(city.full_label())
+            self._current_city = city
+        elif city is not None and city in cities:
+            self.city_var.set(city.full_label())
+            self._current_city = city
+
+    def _choose_default_city(self, code: str):
+        if code == "RU":
+            for city in geo_data.filter_cities("RU", "Москва"):
+                if city.name == "Москва":
+                    return city
+        return geo_data.largest_city(code)
+
+    def _load_location_into_ui(self, loc) -> None:
+        self.country_var.set(self._name_by_code.get(self._country_code, ""))
+        city = None
+        if not loc.custom:
+            city = geo_data.find_city(
+                self._country_code, loc.city or "", loc.lat, loc.lon)
+        if city is None:
+            city = self._choose_default_city(self._country_code)
+        self._populate_cities(city)
+        if city is not None and not loc.custom:
+            self._fill_manual(city.lat, city.lon,
+                              city.location().utc_offset_min)
+        elif loc.custom:
+            self._fill_manual(loc.lat, loc.lon, loc.utc_offset_min)
+        self._apply_custom_state()
+
+    def _fill_manual(self, lat: float | None, lon: float | None,
+                     offset: int | None) -> None:
+        if lat is not None and lon is not None:
+            self.lat_var.set(f"{lat:.4f}")
+            self.lon_var.set(f"{lon:.4f}")
+        if offset is not None:
+            self.offset_var.set(str(int(offset)))
+
+    def _apply_custom_state(self) -> None:
+        custom = bool(self.custom_var.get())
+        self.country_combo.configure(state="disabled" if custom else "readonly")
+        self.city_combo.configure(state="disabled" if custom else "normal")
+        state = "normal" if custom else "disabled"
+        for entry in (self.lat_entry, self.lon_entry, self.offset_entry):
+            entry.configure(state=state)
+
+    def _on_custom_toggle(self) -> None:
+        self._apply_custom_state()
+        self._update_preview()
+
+    def _on_country_selected(self) -> None:
+        name = self.country_var.get()
+        code = self._code_by_name.get(name, "")
+        if not code:
+            return
+        self._country_code = code
+        city = self._choose_default_city(code)
+        self._populate_cities(city)
+        if city is not None:
+            self._fill_manual(city.lat, city.lon,
+                              city.location().utc_offset_min)
+        self._update_preview()
+
+    def _on_city_key(self, event: tk.Event) -> None:
+        if self._loading or self.custom_var.get():
+            return
+        if event.keysym in ("Up", "Down", "Return", "Escape", "Tab"):
+            return
+        query = self.city_var.get()
+        cities = geo_data.filter_cities(self._country_code, query)
+        self._filtered_cities = cities
+        self.city_combo.configure(values=[c.full_label() for c in cities])
+        self._update_preview(typing=True, query=query)
+
+    def _on_city_selected(self) -> None:
+        if self._loading:
+            return
+        city = self._resolve_city_from_ui()
+        if city is not None:
+            self._current_city = city
+            self.city_var.set(city.full_label())
+            self._fill_manual(city.lat, city.lon,
+                              city.location().utc_offset_min)
+            self._populate_cities(city)
+        self._update_preview()
+
+    def _on_city_entered(self) -> None:
+        self._on_city_selected()
+
+    def _on_manual_changed(self) -> None:
+        if self._loading:
+            return
+        if self.custom_var.get():
+            self._update_preview()
+
+    def _parse_manual(self) -> tuple[float, float, int] | None:
+        try:
+            lat = float(self.lat_var.get().strip().replace(",", "."))
+            lon = float(self.lon_var.get().strip().replace(",", "."))
+            off_raw = self.offset_var.get().strip().replace(",", ".")
+            off_f = float(off_raw)
+            off = int(round(off_f))
+        except ValueError:
+            return None
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return None
+        if not (-840.0 <= off_f <= 840.0):
+            return None
+        return lat, lon, off
+
+    def _resolve_city_from_ui(self):
+        text = self.city_var.get().strip()
+        if not text:
+            return None
+        country = geo_data.get_country(self._country_code)
+        if country is None:
+            return None
+        for city in country.cities:
+            if text == city.full_label() or text == city.name:
+                return city
+        return geo_data.resolve_city(self._country_code, text)
+
+    def _set_preview(self, text: str, color: str = ACCENT_DARK) -> None:
+        self.loc_preview_var.set(text)
+        self.loc_preview.configure(fg=color)
+
+    def _update_preview(self, typing: bool = False, query: str = "") -> None:
+        if self.custom_var.get():
+            data = self._parse_manual()
+            if data is None:
+                self._set_preview(
+                    "Проверьте широту (−90…90), долготу (−180…180) и "
+                    "смещение UTC (−840…840 минут).", RED)
+                return
+            lat, lon, off = data
+            loc = astro.Location(geo_data.CUSTOM_LOCATION_TITLE, lat, lon, "",
+                                 off, custom=True)
+            self._set_preview(geo_data.location_summary(loc))
+            return
+        if typing:
+            cities = self._filtered_cities
+            if not cities:
+                self._set_preview(
+                    "Город не найден — измените запрос или выберите из списка.",
+                    RED)
+                return
+            if len(cities) > 1:
+                self._set_preview(
+                    f"Найдено городов: {len(cities)} — выберите нужный из "
+                    "раскрывающегося списка.", MUTED)
+                return
+        city = self._resolve_city_from_ui()
+        if city is None:
+            self._set_preview("Выберите город из списка.", RED)
+            return
+        self._current_city = city
+        loc = city.location()
+        self._fill_manual(loc.lat, loc.lon, loc.utc_offset_min)
+        text = geo_data.location_summary(loc)
+        if city.population:
+            text += " · " + f"{city.population:,}".replace(",", " ") + " чел."
+        if typing:
+            text = "Будет выбран: " + text + ". Нажмите Enter или выберите из списка."
+            self._set_preview(text, MUTED)
+        else:
+            self._set_preview(text)
+
+    def _resolve_location_for_save(self):
+        if self.custom_var.get():
+            data = self._parse_manual()
+            if data is None:
+                messagebox.showerror(
+                    "Место расчёта",
+                    "Проверьте координаты: широта от −90 до 90, долгота от "
+                    "−180 до 180, смещение UTC от −840 до 840 минут.",
+                    parent=self)
+                return None
+            lat, lon, off = data
+            return astro.Location(geo_data.CUSTOM_LOCATION_TITLE, lat, lon, "",
+                                  off, custom=True)
+        city = self._resolve_city_from_ui()
+        if city is None:
+            messagebox.showerror(
+                "Место расчёта",
+                "Выберите город из списка (или включите «Другое место» и "
+                "введите координаты вручную).",
+                parent=self)
+            return None
+        self._fill_manual(city.lat, city.lon, city.location().utc_offset_min)
+        self._current_city = city
+        return city.location()
+
+    # ---------- сохранение ----------
 
     def _save(self) -> None:
         try:
             percent = int(self.scale_var.get())
         except ValueError:
-            percent = int(USER_SCALE * 100)
+            percent = int(round(USER_SCALE * 100))
         percent = max(70, min(200, percent))
+        try:
+            cal_percent = int(self.cal_scale_var.get())
+        except ValueError:
+            cal_percent = int(round(CAL_USER_SCALE * 100))
+        cal_percent = max(70, min(200, cal_percent))
+        location = self._resolve_location_for_save()
+        if location is None:
+            return
         try:
             autostart.set_enabled(self.autostart_var.get())
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("Автозапуск", str(exc), parent=self)
             return
-        self.app.set_close_to_tray(self.tray_var.get())
-        self.app.db.set_setting("ui_scale", str(percent))
+        tray = bool(self.tray_var.get())
         theme_name = self.theme_var.get().strip() or "light"
-        self.app.apply_theme(theme_name)
+        show_sun = bool(self.sun_var.get())
+        show_moon = bool(self.moon_var.get())
         self._close()
-        if percent != int(round(USER_SCALE * 100)):
-            self.app.apply_ui_scale(percent)
-        else:
-            self.app.flash_status("Настройки сохранены")
+        self.app.apply_preferences(
+            ui_percent=percent,
+            cal_percent=cal_percent,
+            theme_name=theme_name,
+            show_sun=show_sun,
+            show_moon=show_moon,
+            location=location,
+            close_to_tray=tray,
+        )
 
     def _close(self) -> None:
         save_geometry(self, self.app.db, "settings")
@@ -3046,7 +4149,7 @@ class ReminderPopup(tk.Toplevel):
 
 class CalendarApp:
     def __init__(self, root: tk.Tk, start_minimized: bool = False):
-        global USER_SCALE, SCALE
+        global USER_SCALE, SCALE, CAL_USER_SCALE, CAL_SCALE
         self.root = root
         self.db = Database()
         try:
@@ -3055,9 +4158,22 @@ class CalendarApp:
             saved_scale = 100
         USER_SCALE = max(0.7, min(2.0, saved_scale / 100))
         SCALE = DPI_SCALE * USER_SCALE
+        try:
+            saved_cal_scale = int(self.db.get_setting("calendar_scale", "100"))
+        except ValueError:
+            saved_cal_scale = 100
+        CAL_USER_SCALE = max(0.7, min(2.0, saved_cal_scale / 100))
+        CAL_SCALE = DPI_SCALE * CAL_USER_SCALE
         self.f = build_fonts(root)
+        self.cf = build_cal_fonts(root, CAL_USER_SCALE)
+        self.cfm = font_linespaces(self.cf)
         self.theme = set_active_theme(self.db.get_setting("theme", "light") or "light")
         self.year = self._initial_year()
+        self.location = geo_data.load_location(self.db)
+        self.show_sun_cells = self.db.get_setting("show_sun_cells", "1") != "0"
+        self.show_moon_cells = self.db.get_setting("show_moon_cells", "1") != "0"
+        self._astro_year = None
+        self._astro_key = None
         self.notes: dict[date, str] = {}
         self.reminders: dict[date, list[Reminder]] = {}
         self.highlights: dict[date, DayHighlight] = {}
@@ -3073,6 +4189,7 @@ class CalendarApp:
         self.phonebook_window: PhonebookWindow | None = None
         self.tools_window: ToolsWindow | None = None
         self.settings_window: SettingsWindow | None = None
+        self.moon_window: MoonWindow | None = None
         self._popup: ReminderPopup | None = None
         self._popup_queue: list[tuple[Reminder, datetime]] = []
         self._snoozes: list[tuple[datetime, Reminder]] = []
@@ -3247,6 +4364,8 @@ class CalendarApp:
                                command=lambda: self.open_tools("uptime"))
         tools_menu.add_command(label="Табель рабочего времени",
                                command=self.open_timesheet)
+        tools_menu.add_command(label="Лунный календарь",
+                               command=self.open_lunar)
         menubar.add_cascade(label="Инструменты", menu=tools_menu)
 
         settings_menu = tk.Menu(menubar, tearoff=0, font=self.f["body"])
@@ -3256,6 +4375,13 @@ class CalendarApp:
         settings_menu.add_command(label="Уменьшить масштаб",
                                   command=lambda: self._zoom_by(-10),
                                   accelerator="Ctrl+-")
+        settings_menu.add_separator()
+        settings_menu.add_command(label="Увеличить календарь",
+                                  command=lambda: self._cal_zoom_by(10),
+                                  accelerator="Ctrl+Alt++")
+        settings_menu.add_command(label="Уменьшить календарь",
+                                  command=lambda: self._cal_zoom_by(-10),
+                                  accelerator="Ctrl+Alt+-")
         settings_menu.add_separator()
         self._tray_menu_var = tk.BooleanVar(value=self.close_to_tray)
         settings_menu.add_checkbutton(
@@ -3351,6 +4477,8 @@ class CalendarApp:
                               command=lambda: self.open_tools("timers"))
         more_menu.add_command(label="Статистика компьютера",
                               command=lambda: self.open_tools("uptime"))
+        more_menu.add_command(label="Лунный календарь",
+                              command=self.open_lunar)
         more_menu.add_separator()
         more_menu.add_command(label="Настройки…", command=self.open_settings)
         more_menu.add_command(label="Справка", command=self.open_help)
@@ -3402,20 +4530,31 @@ class CalendarApp:
 
         for month in range(1, 13):
             self.cards.append(MonthCard(self.inner, self, month))
-        self.columns = 4
+        self.root.update_idletasks()
+        width = self.scroll_canvas.winfo_width()
+        if width <= 1:
+            width = self.root.winfo_width() - px(20)
+        if width <= 1:
+            width = 1000
+        self.columns = self._calc_columns(width)
         self._relayout()
 
         for widget in [self.scroll_canvas, self.inner, *self.cards]:
             widget.bind("<MouseWheel>", self._on_wheel)
             widget.bind("<Button-4>", self._on_wheel)
             widget.bind("<Button-5>", self._on_wheel)
+            widget.bind("<Control-MouseWheel>", self._on_wheel)
+
+    def _calc_columns(self, width: int) -> int:
+        return max(1, min(6, (max(1, int(width)) - cpx(8))
+                          // (cpx(CAL_WIDTH) + cpx(12))))
 
     def _relayout(self) -> None:
-        cols = max(1, min(4, self.columns))
+        cols = max(1, min(6, self.columns))
         for i, card in enumerate(self.cards):
             card.grid(row=i // cols, column=i % cols,
-                      padx=px(6), pady=px(6), sticky="n")
-        for c in range(4):
+                      padx=cpx(6), pady=cpx(6), sticky="n")
+        for c in range(12):
             self.inner.grid_columnconfigure(c, weight=1 if c < cols else 0)
         self.inner.update_idletasks()
         self.scroll_canvas.configure(
@@ -3427,12 +4566,21 @@ class CalendarApp:
 
     def _on_canvas_configure(self, event: tk.Event) -> None:
         self.scroll_canvas.itemconfigure(self.inner_id, width=event.width)
-        cols = max(1, min(4, (event.width - px(8)) // (px(252) + px(12))))
+        cols = self._calc_columns(event.width)
         if cols != self.columns:
             self.columns = cols
             self._relayout()
 
     def _on_wheel(self, event: tk.Event):
+        if (getattr(event, "state", 0) or 0) & 0x0004:
+            if getattr(event, "num", None) == 4:
+                delta = 10
+            elif getattr(event, "num", None) == 5:
+                delta = -10
+            else:
+                delta = 10 if event.delta > 0 else -10
+            self._cal_zoom_by(delta)
+            return "break"
         self.hide_day_tooltip()
         if getattr(event, "num", None) == 4:
             step = -3
@@ -3449,6 +4597,44 @@ class CalendarApp:
         self.notes = self.db.notes_for_year(self.year)
         self.reminders = self.db.reminders_for_year(self.year)
         self.highlights = self.db.highlight_map(self.year)
+
+    # ---------- астрономия ----------
+
+    def astro_year(self) -> "astro.AstroYear":
+        """Астрономические данные на текущий год и место (с кэшем)."""
+        key = (self.year, self.location)
+        if self._astro_year is None or self._astro_key != key:
+            self._astro_year = astro.compute_year(self.year, self.location)
+            self._astro_key = key
+        return self._astro_year
+
+    def sun_for(self, d: date) -> "astro.SunInfo | None":
+        if d.year == self.year:
+            return self.astro_year().sun.get(d)
+        try:
+            return astro.sun_info(d, self.location)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def moon_for(self, d: date) -> "astro.MoonInfo | None":
+        if d.year == self.year:
+            return self.astro_year().moon.get(d)
+        try:
+            return astro.compute_year(d.year, self.location).moon.get(d)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _invalidate_astro(self) -> None:
+        self._astro_year = None
+        self._astro_key = None
+
+    def _refresh_astro_views(self) -> None:
+        self._redraw_all()
+        self.hide_day_tooltip()
+        if self.day_dialog and self.day_dialog.winfo_exists():
+            self.day_dialog.refresh_astro()
+        if self.moon_window and self.moon_window.winfo_exists():
+            self.moon_window.refresh()
 
     def _redraw_all(self) -> None:
         for card in self.cards:
@@ -3554,6 +4740,12 @@ class CalendarApp:
             info.status_text,
             f"{fmt_hours(info.hours)} ч",
         ]
+        sun = self.sun_for(d)
+        if sun is not None:
+            parts.append("солнце: " + sun.short())
+        moon = self.moon_for(d)
+        if moon is not None:
+            parts.append("луна: " + moon.short())
         note = self.notes.get(d, "")
         if note:
             first = note.splitlines()[0].strip()
@@ -3581,6 +4773,12 @@ class CalendarApp:
             fmt_date_ru(d, with_weekday=True),
             f"{info.status_text} · {fmt_hours(info.hours)} ч",
         ]
+        sun = self.sun_for(d)
+        if sun is not None:
+            lines.append("Солнце: " + sun.summary())
+        moon = self.moon_for(d)
+        if moon is not None:
+            lines.append("Луна: " + moon.summary())
         highlight = self.highlights.get(d)
         if highlight is not None:
             lines.append("Выделение: " + (highlight.label or "без пометки"))
@@ -3771,6 +4969,12 @@ class CalendarApp:
         self.root.bind("<Control-KP_Add>", lambda _e: self._zoom_by(10))
         self.root.bind("<Control-minus>", lambda _e: self._zoom_by(-10))
         self.root.bind("<Control-KP_Subtract>", lambda _e: self._zoom_by(-10))
+        self.root.bind("<Control-Alt-plus>", lambda _e: self._cal_zoom_by(10))
+        self.root.bind("<Control-Alt-equal>", lambda _e: self._cal_zoom_by(10))
+        self.root.bind("<Control-Alt-KP_Add>", lambda _e: self._cal_zoom_by(10))
+        self.root.bind("<Control-Alt-minus>", lambda _e: self._cal_zoom_by(-10))
+        self.root.bind("<Control-Alt-KP_Subtract>",
+                       lambda _e: self._cal_zoom_by(-10))
         self.root.bind("<F1>", lambda _e: self.open_help())
         self.root.bind("<Left>", lambda e: self._on_arrow(e, -1))
         self.root.bind("<Right>", lambda e: self._on_arrow(e, 1))
@@ -3822,6 +5026,15 @@ class CalendarApp:
             return
         self.tools_window = ToolsWindow(self, tab)
 
+    def open_lunar(self) -> None:
+        self._ensure_visible()
+        if self.moon_window and self.moon_window.winfo_exists():
+            self.moon_window.lift()
+            self.moon_window.focus_force()
+            self.moon_window.refresh()
+            return
+        self.moon_window = MoonWindow(self)
+
     def open_settings(self) -> None:
         if self.settings_window and self.settings_window.winfo_exists():
             self.settings_window.lift()
@@ -3860,8 +5073,89 @@ class CalendarApp:
         self._rebuild_ui()
         self.flash_status(f"Масштаб интерфейса: {percent}%")
 
+    def _cal_zoom_by(self, delta: int) -> None:
+        percent = int(round(CAL_USER_SCALE * 100)) + delta
+        self.apply_calendar_scale(percent)
+
+    def apply_calendar_scale(self, percent: int) -> None:
+        global CAL_USER_SCALE, CAL_SCALE
+        percent = max(70, min(200, int(percent)))
+        CAL_USER_SCALE = percent / 100
+        CAL_SCALE = DPI_SCALE * CAL_USER_SCALE
+        self.db.set_setting("calendar_scale", str(percent))
+        self._rebuild_ui()
+        self.flash_status(f"Размер календаря: {percent}%")
+
+    def apply_preferences(self, ui_percent=None, cal_percent=None,
+                          theme_name: str | None = None,
+                          show_sun=None, show_moon=None,
+                          location=None, close_to_tray=None) -> None:
+        """Применяет настройки из окна «Настройки» одним действием."""
+        global USER_SCALE, SCALE, CAL_USER_SCALE, CAL_SCALE
+        rebuild = False
+        theme_changed = False
+        if ui_percent is not None:
+            p = max(70, min(200, int(ui_percent)))
+            if abs(p / 100 - USER_SCALE) > 1e-9:
+                USER_SCALE = p / 100
+                SCALE = DPI_SCALE * USER_SCALE
+                rebuild = True
+            self.db.set_setting("ui_scale", str(p))
+        if cal_percent is not None:
+            p = max(70, min(200, int(cal_percent)))
+            if abs(p / 100 - CAL_USER_SCALE) > 1e-9:
+                CAL_USER_SCALE = p / 100
+                CAL_SCALE = DPI_SCALE * CAL_USER_SCALE
+                rebuild = True
+            self.db.set_setting("calendar_scale", str(p))
+        if show_sun is not None and bool(show_sun) != self.show_sun_cells:
+            self.show_sun_cells = bool(show_sun)
+            self.db.set_setting("show_sun_cells",
+                                "1" if self.show_sun_cells else "0")
+            rebuild = True
+        if show_moon is not None and bool(show_moon) != self.show_moon_cells:
+            self.show_moon_cells = bool(show_moon)
+            self.db.set_setting("show_moon_cells",
+                                "1" if self.show_moon_cells else "0")
+            rebuild = True
+        if theme_name:
+            theme_name = (theme_name.strip() or "light")
+            if theme_name not in THEMES:
+                theme_name = "light"
+            if theme_name != self.theme:
+                self.theme = set_active_theme(theme_name)
+                self.db.set_setting("theme", self.theme)
+                rebuild = True
+                theme_changed = True
+        loc_changed = False
+        if location is not None and location != self.location:
+            self.location = location
+            geo_data.save_location(self.db, location)
+            self._invalidate_astro()
+            loc_changed = True
+        if close_to_tray is not None:
+            self.set_close_to_tray(close_to_tray)
+        if rebuild:
+            self._rebuild_ui()
+            if theme_changed:
+                try:
+                    if self.tray and self.tray.available:
+                        self.tray.refresh_menu()
+                        self.tray.refresh_image()
+                except Exception:  # noqa: BLE001
+                    pass
+        if loc_changed:
+            self._refresh_astro_views()
+        self.flash_status("Настройки сохранены")
+
     def _rebuild_ui(self) -> None:
         """Перестраивает главное окно (используется после смены темы/масштаба)."""
+        scroll_fraction = 0.0
+        try:
+            if hasattr(self, "scroll_canvas") and self.scroll_canvas.winfo_exists():
+                scroll_fraction = self.scroll_canvas.yview()[0]
+        except Exception:  # noqa: BLE001
+            scroll_fraction = 0.0
         self.hide_day_tooltip()
         if self.tooltip is not None:
             try:
@@ -3876,11 +5170,17 @@ class CalendarApp:
         self.cards = []
         self.columns = 0
         self.f = build_fonts(self.root)
+        self.cf = build_cal_fonts(self.root, CAL_USER_SCALE)
+        self.cfm = font_linespaces(self.cf)
         self._setup_styles()
         self._build_ui()
         self._load_data()
         self._redraw_all()
         self._update_year_summary()
+        try:
+            self.scroll_canvas.yview_moveto(max(0.0, min(1.0, scroll_fraction)))
+        except Exception:  # noqa: BLE001
+            pass
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         min_w = min(px(700), 900, sw - px(40))
         min_h = min(px(500), 640, sh - px(100))
@@ -4225,6 +5525,32 @@ def run_selftest() -> int:
     except Exception as exc:  # noqa: BLE001
         ok = False
         lines.append("timers=fail: " + repr(exc))
+    try:
+        passed, message = astro.selftest()
+        lines.append(message)
+        if not passed:
+            ok = False
+    except Exception as exc:  # noqa: BLE001
+        ok = False
+        lines.append("astro=fail: " + repr(exc))
+    try:
+        countries = geo_data.countries()
+        assert len(countries) > 100, len(countries)
+        assert sum(len(c.cities) for c in countries) > 5000
+        assert countries[0].code == "RU" and countries[0].name == "Россия"
+        moscow = geo_data.find_city("RU", "Москва")
+        assert moscow is not None and moscow.location().tz_name == "Europe/Moscow"
+        berlin = geo_data.find_city("DE", "Берлин")
+        assert berlin is not None and berlin.location().tz_name == "Europe/Berlin"
+        assert geo_data.filter_cities("RU", "Мурманск")
+        default = geo_data.default_location()
+        assert default.city == "Москва"
+        lines.append(
+            f"geo=ok countries={len(countries)} cities="
+            f"{sum(len(c.cities) for c in countries)}")
+    except Exception as exc:  # noqa: BLE001
+        ok = False
+        lines.append("geo=fail: " + repr(exc))
     for module in ("pystray", "PIL", "PIL.ImageDraw", "winreg", "sqlite3"):
         try:
             __import__(module)
