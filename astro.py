@@ -244,8 +244,8 @@ def _sun_terms(jd: float) -> tuple[float, float, float]:
     return decl, eqtime, lam % 360.0
 
 
-def _adjust_event_minutes(m: int, d: date, loc: Location,
-                          base_offset: int) -> tuple[int, int]:
+def _adjust_event_minutes(m: float, d: date, loc: Location,
+                          base_offset: int) -> tuple[float, int]:
     """Уточняет местное время события с учётом перехода на летнее время."""
     # m — минуты от местной полуночи по смещению base_offset
     try:
@@ -285,16 +285,19 @@ def sun_info(d: date, loc: Location) -> SunInfo:
     ha = math.degrees(math.acos(cos_ha))
     sunrise_f = noon_min - 4.0 * ha
     sunset_f = noon_min + 4.0 * ha
-    sunrise, _ = _adjust_event_minutes(int(round(sunrise_f)), d, loc, offset)
-    sunset, _ = _adjust_event_minutes(int(round(sunset_f)), d, loc, offset)
-    day_length = int(round(8.0 * ha))
-    if not (0 <= sunrise < 1440) or not (0 <= sunset <= 1440) or sunset < sunrise:
-        # Редкий случай у границы полярного дня/ночи при переходе времени
-        sunrise = max(0, min(1439, sunrise))
-        sunset = max(0, min(1440, sunset))
-        if sunset < sunrise:
-            day_length = max(0, min(1440, sunset - sunrise))
-            sunset = sunrise + day_length
+    sunrise_wall, off_rise = _adjust_event_minutes(sunrise_f, d, loc, offset)
+    sunset_wall, off_set = _adjust_event_minutes(sunset_f, d, loc, offset)
+    sunrise = int(round(sunrise_wall))
+    sunset = int(round(sunset_wall))
+    # Продолжительность дня считаем по тем же округлённым значениям
+    # восхода и заката, которые показываются пользователю.
+    if off_rise == off_set:
+        day_length = max(0, sunset - sunrise)
+    else:
+        day_length = int(round((sunset_wall - off_set)
+                               - (sunrise_wall - off_rise)))
+        if day_length <= 0:
+            day_length = max(0, sunset - sunrise)
     return SunInfo(sunrise, sunset, day_length, None, noon_min % 1440.0)
 
 
@@ -778,6 +781,15 @@ def selftest() -> tuple[bool, str]:
         assert summer.day_length and 1000 < summer.day_length < 1100, summer
         assert winter.day_length and 400 < winter.day_length < 500, winter
         assert summer.sunrise is not None and summer.sunset is not None
+        assert summer.day_length == summer.sunset - summer.sunrise, summer
+        assert winter.sunrise is not None and winter.sunset is not None
+        assert winter.day_length == winter.sunset - winter.sunrise, winter
+        # Закат после местной полуночи (Рейкьявик в июне) не обрезается
+        reykjavik = Location(
+            "Рейкьявик", 64.1355, -21.8954, "Atlantic/Reykjavik", 0)
+        rk = sun_info(date(2026, 6, 21), reykjavik)
+        assert rk.sunrise is not None and rk.sunset is not None
+        assert rk.sunset > 1440 and rk.day_length == rk.sunset - rk.sunrise, rk
         # Мурманск: полярный день летом и полярная ночь зимой
         murmansk = Location("Мурманск", 68.9585, 33.0827, "Europe/Moscow", 180)
         assert sun_info(date(2026, 6, 21), murmansk).polar == "day"
